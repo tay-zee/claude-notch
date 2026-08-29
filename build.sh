@@ -10,6 +10,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/release/ClaudeNotch" "$APP/Contents/MacOS/ClaudeNotch"
 cp "Info.plist" "$APP/Contents/Info.plist"
+[ -f "AppIcon.icns" ] && cp "AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # Prefer a real signing identity (keeps Keychain "Always Allow" stable across
 # rebuilds); fall back to ad-hoc when none is installed.
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
