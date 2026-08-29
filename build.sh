@@ -23,4 +23,16 @@ else
 fi
 
 echo "Built: $APP"
-echo "Run:   open \"$APP\""
+
+# ./build.sh --install  →  replace the copy in /Applications and relaunch it
+if [ "${1:-}" = "--install" ]; then
+    DEST="/Applications/Claude Notch.app"
+    pkill -x ClaudeNotch 2>/dev/null || true
+    sleep 1
+    rm -rf "$DEST"
+    cp -R "$APP" "$DEST"
+    open "$DEST"
+    echo "Installed and launched: $DEST"
+else
+    echo "Run:   open \"$APP\"   (or ./build.sh --install to update /Applications)"
+fi
