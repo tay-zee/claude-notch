@@ -11,8 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.controller = controller
         controller.show()
 
-        fullscreenMonitor = FullscreenMonitor { [weak controller] hidden in
-            controller?.setHidden(hidden)
+        fullscreenMonitor = FullscreenMonitor { [weak self] hidden in
+            self?.controller?.setHidden(hidden)
+            self?.model.setActive(!hidden)
         }
 
         NotificationManager.requestAuthorization()

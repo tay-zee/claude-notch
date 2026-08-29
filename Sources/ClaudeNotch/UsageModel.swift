@@ -46,21 +46,44 @@ final class UsageModel: ObservableObject {
     @Published var snapshot = UsageSnapshot()
     private var timer: Timer?
 
+    private var active = true
+
     func startAutoRefresh() {
         refresh()
-        // The usage endpoint rate-limits aggressive polling (429s at 60s),
-        // so poll gently and refresh on hover when stale instead.
-        let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in
+        startTimerIfNeeded()
+    }
+
+    /// Polling runs only while the notch is visible (allowed app frontmost,
+    /// not fullscreen), which keeps total request volume low enough for the
+    /// undocumented rate limit; 429s still degrade gracefully to stale data.
+    private func startTimerIfNeeded() {
+        guard active, timer == nil else { return }
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    /// Called when the notch expands: refresh if the data is over 2 min old.
-    func refreshIfStale() {
+    /// Called when the notch is shown or hidden by the focus filter /
+    /// fullscreen fade. Hidden stops polling entirely; shown restarts it and
+    /// refreshes right away (unless the data is under 30s old).
+    func setActive(_ isActive: Bool) {
+        guard isActive != active else { return }
+        active = isActive
+        if isActive {
+            startTimerIfNeeded()
+            refreshIfStale(olderThan: 30)
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    /// Refresh if the data is older than the given interval.
+    func refreshIfStale(olderThan threshold: TimeInterval = 120) {
         guard let fetched = snapshot.fetchedAt else { return refresh() }
-        if Date().timeIntervalSince(fetched) > 120 { refresh() }
+        if Date().timeIntervalSince(fetched) > threshold { refresh() }
     }
 
     func refresh() {
