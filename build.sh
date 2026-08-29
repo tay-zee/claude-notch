@@ -10,7 +10,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/release/ClaudeNotch" "$APP/Contents/MacOS/ClaudeNotch"
 cp "Info.plist" "$APP/Contents/Info.plist"
-codesign --force -s - "$APP" >/dev/null 2>&1
+# Prefer a real signing identity (keeps Keychain "Always Allow" stable across
+# rebuilds); fall back to ad-hoc when none is installed.
+IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Developer ID Application|Apple Development/{print $2; exit}')
+if [ -n "${IDENTITY}" ]; then
+    codesign --force -s "$IDENTITY" "$APP" >/dev/null 2>&1
+    echo "Signed with: $IDENTITY"
+else
+    codesign --force -s - "$APP" >/dev/null 2>&1
+    echo "Signed ad-hoc (install an Apple Development cert for a stable signature)"
+fi
 
 echo "Built: $APP"
 echo "Run:   open \"$APP\""

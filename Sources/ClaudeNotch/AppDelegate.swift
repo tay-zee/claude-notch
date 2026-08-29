@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller?.setHidden(hidden)
         }
 
+        NotificationManager.requestAuthorization()
         model.startAutoRefresh()
 
         NotificationCenter.default.addObserver(

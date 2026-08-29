@@ -113,7 +113,8 @@ struct CollapsedContent: View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             HStack(spacing: 5) {
-                UsageStrip(percent: snapshot.session?.percent)
+                UsageStrip(percent: snapshot.session?.percent,
+                           overrideColor: paceOverrideColor)
                     .frame(height: 3)
                 if warn, let worstWeekly {
                     Circle()
@@ -131,6 +132,18 @@ struct CollapsedContent: View {
             .padding(.bottom, 3.5)
         }
         .frame(maxHeight: .infinity)
+    }
+
+    /// When the burn rate says the session caps out before reset, the strip
+    /// warns by color even while the raw percentage is still low.
+    private var paceOverrideColor: Color? {
+        guard snapshot.sessionOnPaceToRunOut,
+              let forecast = snapshot.sessionForecast,
+              let reset = snapshot.session?.resetsAt else { return nil }
+        let gap = reset.timeIntervalSince(forecast.runsOutAt)
+        return gap > 1800
+            ? Color(red: 0.98, green: 0.35, blue: 0.35)
+            : Color(red: 0.98, green: 0.75, blue: 0.24)
     }
 }
 
@@ -196,6 +209,18 @@ struct ExpandedContent: View {
                                     .font(.system(size: 9.5, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.5))
                             }
+                        }
+                        if let pace = forecastText(snap) {
+                            HStack(spacing: 4) {
+                                Image(systemName: snap.sessionOnPaceToRunOut
+                                    ? "flame.fill" : "checkmark.circle")
+                                    .font(.system(size: 8))
+                                Text(pace)
+                                    .font(.system(size: 9.5, design: .rounded))
+                            }
+                            .foregroundStyle(snap.sessionOnPaceToRunOut
+                                ? Color.orange.opacity(0.95)
+                                : Color.white.opacity(0.5))
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -282,16 +307,18 @@ struct LabeledBar: View {
 
 struct UsageStrip: View {
     let percent: Double?
+    var overrideColor: Color?
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.13))
                 if let percent {
+                    let color = overrideColor ?? usageColor(percent)
                     Capsule()
                         .fill(
                             LinearGradient(
-                                colors: [usageColor(percent).opacity(0.75), usageColor(percent)],
+                                colors: [color.opacity(0.75), color],
                                 startPoint: .leading, endPoint: .trailing
                             )
                         )
@@ -353,6 +380,22 @@ func resetText(_ date: Date?) -> String? {
     if h >= 24 { return "resets in \(h / 24)d \(h % 24)h" }
     if h > 0 { return "resets in \(h)h \(m)m" }
     return "resets in \(m)m"
+}
+
+func forecastText(_ snap: UsageSnapshot) -> String? {
+    guard let forecast = snap.sessionForecast else { return nil }
+    let rate = max(1, Int(forecast.percentPerHour.rounded()))
+    if let reset = snap.session?.resetsAt, forecast.runsOutAt < reset {
+        let gap = reset.timeIntervalSince(forecast.runsOutAt)
+        return "pace \(rate)%/h · caps out \(shortDuration(gap)) before reset"
+    }
+    return "pace \(rate)%/h · clears the reset"
+}
+
+func shortDuration(_ secs: TimeInterval) -> String {
+    let minutes = Int(secs) / 60
+    if minutes >= 60 { return "\(minutes / 60)h \(minutes % 60)m" }
+    return "\(minutes)m"
 }
 
 func tokenString(_ n: Int) -> String {

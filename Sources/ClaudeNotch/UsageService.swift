@@ -2,46 +2,53 @@ import Foundation
 import Security
 
 /// Fetches subscription usage from Anthropic's OAuth usage endpoint using the
-/// credentials Claude Code stores in the macOS Keychain.
+/// credentials Claude Code stores in the macOS Keychain. When the access token
+/// expires it refreshes it itself, caching the rotated pair in an app-local
+/// Keychain item so Claude Code's own entry is never modified.
 enum UsageService {
     struct Credentials {
         let accessToken: String
         let plan: String?
         let expiresAt: Date?
+        let refreshToken: String?
     }
+
+    private static let claudeCodeService = "Claude Code-credentials"
+    private static let cacheService = "ClaudeNotch-cached-oauth"
+    /// Anthropic's public OAuth client id for Claude Code.
+    private static let oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+
+    // MARK: - Fetch
 
     static func fetch() async -> UsageSnapshot {
         var snap = UsageSnapshot()
         snap.fetchedAt = Date()
 
-        guard let creds = loadCredentials() else {
+        guard var creds = loadCredentials() else {
             snap.errorMessage = "No Claude Code credentials found. Sign in with the Claude Code CLI, then right-click → Refresh."
             return snap
         }
         snap.plan = creds.plan
 
-        do {
-            var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
-            request.httpMethod = "GET"
-            request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
-            request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = 15
+        // Refresh proactively if the token is expired (or about to be).
+        if let exp = creds.expiresAt, exp.timeIntervalSinceNow < 60,
+           let rt = creds.refreshToken,
+           let refreshed = await refreshAccessToken(rt, plan: creds.plan) {
+            creds = refreshed
+        }
 
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else {
-                if status == 401 || status == 403 {
-                    snap.errorMessage = "Session token expired — run `claude` in a terminal to refresh it."
-                } else if status == 429 {
-                    snap.rateLimited = true
-                    snap.errorMessage = "Rate limited by the usage API — retrying shortly."
-                } else {
-                    snap.errorMessage = "Anthropic API returned HTTP \(status)."
-                }
-                return snap
-            }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        var result = await performRequest(token: creds.accessToken)
+
+        // Stale token that thought it was valid: refresh once and retry.
+        if result.status == 401, let rt = creds.refreshToken,
+           let refreshed = await refreshAccessToken(rt, plan: creds.plan) {
+            creds = refreshed
+            result = await performRequest(token: creds.accessToken)
+        }
+
+        switch result.status {
+        case 200:
+            guard let json = result.json else {
                 snap.errorMessage = "Unexpected response from the usage API."
                 return snap
             }
@@ -55,11 +62,37 @@ enum UsageService {
             if snap.session == nil && snap.week == nil {
                 snap.errorMessage = "Usage API responded but no limit windows were found (API plans don't report subscription usage)."
             }
-        } catch {
-            snap.errorMessage = "Network error: \(error.localizedDescription)"
+        case 401, 403:
+            snap.errorMessage = "Couldn't refresh the session token — run `claude` in a terminal to sign in again."
+        case 429:
+            snap.rateLimited = true
+            snap.errorMessage = "Rate limited by the usage API — retrying shortly."
+        case 0:
+            snap.errorMessage = "Network error: \(result.errorDescription ?? "unknown")"
+        default:
+            snap.errorMessage = "Anthropic API returned HTTP \(result.status)."
         }
         return snap
     }
+
+    private static func performRequest(token: String) async -> (status: Int, json: [String: Any]?, errorDescription: String?) {
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 15
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return (status, json, nil)
+        } catch {
+            return (0, nil, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Parsing
 
     /// The `limits` array is the structured source of truth: session and
     /// weekly-all windows, plus one `weekly_scoped` entry per model-specific
@@ -107,12 +140,54 @@ enum UsageService {
         return f.date(from: s)
     }
 
+    // MARK: - Token refresh
+
+    private static func refreshAccessToken(_ refreshToken: String, plan: String?) async -> Credentials? {
+        var request = URLRequest(url: URL(string: "https://console.anthropic.com/v1/oauth/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 15
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": oauthClientID,
+        ])
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = json["access_token"] as? String
+        else { return nil }
+
+        let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+        let creds = Credentials(
+            accessToken: access,
+            plan: plan,
+            expiresAt: Date().addingTimeInterval(expiresIn),
+            refreshToken: (json["refresh_token"] as? String) ?? refreshToken
+        )
+        saveCachedCredentials(creds)
+        return creds
+    }
+
     // MARK: - Credentials
 
     static func loadCredentials() -> Credentials? {
-        let data = keychainData(service: "Claude Code-credentials") ?? fileCredentialsData()
-        guard let data,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let claudeCode = (keychainData(service: claudeCodeService) ?? fileCredentialsData())
+            .flatMap(parseCredentials)
+        let cached = keychainData(service: cacheService).flatMap(parseCredentials)
+
+        switch (claudeCode, cached) {
+        case (nil, let c): return c
+        case (let c, nil): return c
+        case (let cc?, let ours?):
+            // Prefer whichever token expires later; if Claude Code re-auths,
+            // its fresher pair wins again automatically.
+            return (ours.expiresAt ?? .distantPast) > (cc.expiresAt ?? .distantFuture) ? ours : cc
+        }
+    }
+
+    private static func parseCredentials(_ data: Data) -> Credentials? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let oauth = root["claudeAiOauth"] as? [String: Any],
               let token = oauth["accessToken"] as? String else { return nil }
 
@@ -124,7 +199,30 @@ enum UsageService {
         if let ms = (oauth["expiresAt"] as? NSNumber)?.doubleValue {
             expires = Date(timeIntervalSince1970: ms / 1000)
         }
-        return Credentials(accessToken: token, plan: plan, expiresAt: expires)
+        return Credentials(
+            accessToken: token,
+            plan: plan,
+            expiresAt: expires,
+            refreshToken: oauth["refreshToken"] as? String
+        )
+    }
+
+    private static func saveCachedCredentials(_ creds: Credentials) {
+        var oauth: [String: Any] = ["accessToken": creds.accessToken]
+        if let rt = creds.refreshToken { oauth["refreshToken"] = rt }
+        if let exp = creds.expiresAt { oauth["expiresAt"] = exp.timeIntervalSince1970 * 1000 }
+        if let plan = creds.plan { oauth["subscriptionType"] = plan.lowercased() }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth]) else { return }
+
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cacheService,
+            kSecAttrAccount as String: "oauth",
+        ]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = data
+        SecItemAdd(add as CFDictionary, nil)
     }
 
     private static func keychainData(service: String) -> Data? {

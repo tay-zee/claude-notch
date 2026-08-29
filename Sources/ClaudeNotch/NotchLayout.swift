@@ -8,7 +8,7 @@ struct NotchLayout {
     let hasRealNotch: Bool
 
     /// Size of the content area that appears below the notch when expanded.
-    static let expandedContentSize = CGSize(width: 400, height: 172)
+    static let expandedContentSize = CGSize(width: 400, height: 186)
     /// How far the collapsed "tongue" extends below the notch.
     static let collapsedTongue: CGFloat = 10
 
