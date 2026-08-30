@@ -16,7 +16,9 @@ cp "Info.plist" "$APP/Contents/Info.plist"
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
     | awk -F'"' '/Developer ID Application|Apple Development/{print $2; exit}')
 if [ -n "${IDENTITY}" ]; then
-    codesign --force -s "$IDENTITY" "$APP" >/dev/null 2>&1
+    # Hardened runtime + secure timestamp: required for notarization,
+    # harmless for local use.
+    codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP" >/dev/null 2>&1
     echo "Signed with: $IDENTITY"
 else
     codesign --force -s - "$APP" >/dev/null 2>&1
