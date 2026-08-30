@@ -129,7 +129,7 @@ struct CollapsedContent: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 3.5)
+            .padding(.bottom, 2.5)
         }
         .frame(maxHeight: .infinity)
     }
