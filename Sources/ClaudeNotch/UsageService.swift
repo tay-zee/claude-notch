@@ -24,7 +24,22 @@ enum UsageService {
         var snap = UsageSnapshot()
         snap.fetchedAt = Date()
 
-        guard var creds = loadCredentials() else {
+        // Prefer the app-local token chain: reading our own Keychain item
+        // never prompts, whereas Claude Code's item re-prompts every time
+        // Claude Code rewrites it (each of its token refreshes resets the
+        // access list). Its item is only touched when our chain can't serve.
+        if let creds = await usableCredentials(from: cachedCredentials()) {
+            snap.plan = creds.plan
+            let result = await performRequest(token: creds.accessToken)
+            if result.status != 401 && result.status != 403 {
+                apply(result, to: &snap)
+                return snap
+            }
+            // Our chain is dead — drop it and fall back to Claude Code's.
+            clearCachedCredentials()
+        }
+
+        guard var creds = claudeCodeCredentials() else {
             snap.errorMessage = "No Claude Code credentials found. Sign in with the Claude Code CLI, then right-click → Refresh."
             return snap
         }
@@ -46,11 +61,33 @@ enum UsageService {
             result = await performRequest(token: creds.accessToken)
         }
 
+        if result.status == 200 {
+            // Seed the app-local chain so future fetches skip Claude Code's
+            // item (and its prompts) entirely.
+            saveCachedCredentials(creds)
+        }
+        apply(result, to: &snap)
+        return snap
+    }
+
+    /// Returns credentials ready to use without touching Claude Code's
+    /// Keychain item: valid as-is, or refreshed via our own chain.
+    private static func usableCredentials(from creds: Credentials?) async -> Credentials? {
+        guard let creds else { return nil }
+        if let exp = creds.expiresAt, exp.timeIntervalSinceNow > 60 { return creds }
+        guard let rt = creds.refreshToken else { return nil }
+        return await refreshAccessToken(rt, plan: creds.plan)
+    }
+
+    private static func apply(
+        _ result: (status: Int, json: [String: Any]?, errorDescription: String?),
+        to snap: inout UsageSnapshot
+    ) {
         switch result.status {
         case 200:
             guard let json = result.json else {
                 snap.errorMessage = "Unexpected response from the usage API."
-                return snap
+                return
             }
             snap.session = window(from: json["five_hour"])
             snap.week = window(from: json["seven_day"])
@@ -72,7 +109,6 @@ enum UsageService {
         default:
             snap.errorMessage = "Anthropic API returned HTTP \(result.status)."
         }
-        return snap
     }
 
     private static func performRequest(token: String) async -> (status: Int, json: [String: Any]?, errorDescription: String?) {
@@ -171,19 +207,22 @@ enum UsageService {
 
     // MARK: - Credentials
 
-    static func loadCredentials() -> Credentials? {
-        let claudeCode = (keychainData(service: claudeCodeService) ?? fileCredentialsData())
+    static func claudeCodeCredentials() -> Credentials? {
+        (keychainData(service: claudeCodeService) ?? fileCredentialsData())
             .flatMap(parseCredentials)
-        let cached = keychainData(service: cacheService).flatMap(parseCredentials)
+    }
 
-        switch (claudeCode, cached) {
-        case (nil, let c): return c
-        case (let c, nil): return c
-        case (let cc?, let ours?):
-            // Prefer whichever token expires later; if Claude Code re-auths,
-            // its fresher pair wins again automatically.
-            return (ours.expiresAt ?? .distantPast) > (cc.expiresAt ?? .distantFuture) ? ours : cc
-        }
+    static func cachedCredentials() -> Credentials? {
+        keychainData(service: cacheService).flatMap(parseCredentials)
+    }
+
+    static func clearCachedCredentials() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cacheService,
+            kSecAttrAccount as String: "oauth",
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 
     private static func parseCredentials(_ data: Data) -> Credentials? {
