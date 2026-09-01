@@ -29,7 +29,9 @@ On first launch:
 1. macOS asks for Keychain access ("Claude Notch wants to use your confidential information…") — click **Always Allow**. This is the app reading the OAuth token Claude Code stores, so it can ask Anthropic for your usage.
 2. Approve the notification prompt if you want the 80%/95% limit alerts.
 
-Right-click the notch for: Refresh Now, the focus-filter toggle, Launch at Login, and Quit.
+Right-click the notch for: Refresh Now, Sign In to Claude, the focus-filter toggle, Launch at Login, and Quit.
+
+**If macOS keeps asking for Keychain permission:** Claude Code rotates its tokens daily and resets its Keychain item's access list each time, which re-triggers the prompt for any app reading it. Right-click → **Sign In to Claude…** gives Claude Notch its own sign-in (browser approval, paste the code) and an independent token chain — after that it never reads Claude Code's Keychain item again and the prompts stop for good.
 
 ## Build from source
 

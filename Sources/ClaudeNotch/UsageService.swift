@@ -11,12 +11,17 @@ enum UsageService {
         let plan: String?
         let expiresAt: Date?
         let refreshToken: String?
+        /// True when this chain came from the app's own OAuth sign-in rather
+        /// than a copy of Claude Code's tokens. Independent chains are never
+        /// rotated out from under us, so they never fall back to reading
+        /// Claude Code's Keychain item.
+        var independent = false
     }
 
     private static let claudeCodeService = "Claude Code-credentials"
     private static let cacheService = "ClaudeNotch-cached-oauth"
     /// Anthropic's public OAuth client id for Claude Code.
-    private static let oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    static let oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 
     // MARK: - Fetch
 
@@ -28,15 +33,26 @@ enum UsageService {
         // never prompts, whereas Claude Code's item re-prompts every time
         // Claude Code rewrites it (each of its token refreshes resets the
         // access list). Its item is only touched when our chain can't serve.
-        if let creds = await usableCredentials(from: cachedCredentials()) {
+        let cached = cachedCredentials()
+        if let creds = await usableCredentials(from: cached) {
             snap.plan = creds.plan
             let result = await performRequest(token: creds.accessToken)
             if result.status != 401 && result.status != 403 {
                 apply(result, to: &snap)
                 return snap
             }
-            // Our chain is dead — drop it and fall back to Claude Code's.
             clearCachedCredentials()
+            if creds.independent {
+                snap.errorMessage = "Claude sign-in expired — right-click the notch → Sign In to Claude."
+                return snap
+            }
+            // Borrowed chain is dead — fall back to Claude Code's.
+        } else if let cached, cached.independent {
+            // Independent chain couldn't refresh right now (transient network
+            // issue, or genuinely revoked). Never silently fall back to
+            // Claude Code's item — that's what triggers Keychain prompts.
+            snap.errorMessage = "Couldn't refresh the Claude sign-in — retrying. If this persists, right-click → Sign In to Claude."
+            return snap
         }
 
         guard var creds = claudeCodeCredentials() else {
@@ -76,7 +92,7 @@ enum UsageService {
         guard let creds else { return nil }
         if let exp = creds.expiresAt, exp.timeIntervalSinceNow > 60 { return creds }
         guard let rt = creds.refreshToken else { return nil }
-        return await refreshAccessToken(rt, plan: creds.plan)
+        return await refreshAccessToken(rt, plan: creds.plan, independent: creds.independent)
     }
 
     private static func apply(
@@ -178,7 +194,9 @@ enum UsageService {
 
     // MARK: - Token refresh
 
-    private static func refreshAccessToken(_ refreshToken: String, plan: String?) async -> Credentials? {
+    private static func refreshAccessToken(
+        _ refreshToken: String, plan: String?, independent: Bool = false
+    ) async -> Credentials? {
         var request = URLRequest(url: URL(string: "https://console.anthropic.com/v1/oauth/token")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -199,7 +217,8 @@ enum UsageService {
             accessToken: access,
             plan: plan,
             expiresAt: Date().addingTimeInterval(expiresIn),
-            refreshToken: (json["refresh_token"] as? String) ?? refreshToken
+            refreshToken: (json["refresh_token"] as? String) ?? refreshToken,
+            independent: independent
         )
         saveCachedCredentials(creds)
         return creds
@@ -242,15 +261,17 @@ enum UsageService {
             accessToken: token,
             plan: plan,
             expiresAt: expires,
-            refreshToken: oauth["refreshToken"] as? String
+            refreshToken: oauth["refreshToken"] as? String,
+            independent: (oauth["independent"] as? Bool) ?? false
         )
     }
 
-    private static func saveCachedCredentials(_ creds: Credentials) {
+    static func saveCachedCredentials(_ creds: Credentials) {
         var oauth: [String: Any] = ["accessToken": creds.accessToken]
         if let rt = creds.refreshToken { oauth["refreshToken"] = rt }
         if let exp = creds.expiresAt { oauth["expiresAt"] = exp.timeIntervalSince1970 * 1000 }
         if let plan = creds.plan { oauth["subscriptionType"] = plan.lowercased() }
+        if creds.independent { oauth["independent"] = true }
         guard let data = try? JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth]) else { return }
 
         let base: [String: Any] = [

@@ -62,6 +62,9 @@ struct NotchRootView: View {
             }
             .contextMenu {
                 Button("Refresh Now") { model.refresh() }
+                Button("Sign In to Claude…") {
+                    OAuthSignIn.begin { model.refresh() }
+                }
                 Toggle("Only Show in VS Code & Claude", isOn: Binding(
                     get: { FocusFilter.isEnabled },
                     set: { on in
