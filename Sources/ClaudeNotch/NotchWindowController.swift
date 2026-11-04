@@ -16,7 +16,7 @@ final class NotchWindowController {
     private var collapseWorkItem: DispatchWorkItem?
     private var hiddenForFullscreen = false
 
-    init(model: UsageModel) {
+    init(model: UsageModel, sessions: SessionMonitor) {
         guard let screen = NotchLayout.targetScreen() else {
             fatalError("No screens available")
         }
@@ -41,6 +41,7 @@ final class NotchWindowController {
 
         let root = NotchRootView()
             .environmentObject(model)
+            .environmentObject(sessions)
             .environmentObject(state)
         panel.contentView = NSHostingView(rootView: root)
 
@@ -50,10 +51,24 @@ final class NotchWindowController {
                 self?.applyExpansion(expanded)
             }
             .store(in: &cancellables)
+
+        // The panel follows the content height while open.
+        state.$expandedContentHeight
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, self.state.expanded else { return }
+                self.panel.setFrame(self.layout.frame(for: self.expandedSize), display: true)
+            }
+            .store(in: &cancellables)
     }
 
     func show() {
         panel.orderFrontRegardless()
+    }
+
+    private var expandedSize: CGSize {
+        layout.expandedWindowSize(contentHeight: state.expandedContentHeight)
     }
 
     private func applyExpansion(_ expanded: Bool) {
@@ -61,7 +76,7 @@ final class NotchWindowController {
         collapseWorkItem = nil
         if expanded {
             // Grow the window immediately; SwiftUI animates the shape into it.
-            panel.setFrame(layout.frame(for: layout.expandedWindowSize), display: true)
+            panel.setFrame(layout.frame(for: expandedSize), display: true)
         } else {
             // Let the SwiftUI collapse animation play before shrinking the window.
             let item = DispatchWorkItem { [weak self] in
@@ -87,7 +102,7 @@ final class NotchWindowController {
         guard let screen = NotchLayout.targetScreen() else { return }
         layout = NotchLayout(screen: screen)
         state.layout = layout
-        let size = state.expanded ? layout.expandedWindowSize : layout.collapsedSize
+        let size = state.expanded ? expandedSize : layout.collapsedSize
         panel.setFrame(layout.frame(for: size), display: true)
     }
 }

@@ -1,7 +1,47 @@
 import Foundation
 
-/// Approximate token throughput over the last 24h, computed from the JSONL
-/// transcripts Claude Code writes under ~/.claude/projects.
+/// Token throughput over the last 24h, computed from the JSONL transcripts
+/// Claude Code writes under ~/.claude/projects: the total, an hourly
+/// histogram, and the split by model.
+struct LocalActivity: Equatable {
+    struct ModelShare: Equatable {
+        var name: String
+        var tokens: Int
+    }
+
+    var tokens: Int
+    /// 24 hourly buckets, oldest first; the last one is the current hour.
+    var hourly: [Int]
+    /// Largest share first.
+    var byModel: [ModelShare]
+
+    static func build(samples: [(time: Date, model: String, tokens: Int)], now: Date) -> LocalActivity {
+        var hourly = [Int](repeating: 0, count: 24)
+        var perModel: [String: Int] = [:]
+        var total = 0
+        for sample in samples {
+            let age = now.timeIntervalSince(sample.time)
+            guard age >= 0, age < 24 * 3600 else { continue }
+            let hoursAgo = Int(age / 3600)
+            hourly[23 - hoursAgo] += sample.tokens
+            perModel[displayName(forModel: sample.model), default: 0] += sample.tokens
+            total += sample.tokens
+        }
+        let shares = perModel.map { ModelShare(name: $0.key, tokens: $0.value) }
+            .sorted { $0.tokens != $1.tokens ? $0.tokens > $1.tokens : $0.name < $1.name }
+        return LocalActivity(tokens: total, hourly: hourly, byModel: shares)
+    }
+
+    /// "claude-fable-5-1" → "Fable", "claude-opus-5-5" → "Opus", …
+    static func displayName(forModel id: String) -> String {
+        let lower = id.lowercased()
+        for family in ["fable", "opus", "sonnet", "haiku", "mythos"] where lower.contains(family) {
+            return family.prefix(1).uppercased() + family.dropFirst()
+        }
+        return id.isEmpty ? "Other" : id
+    }
+}
+
 enum LocalUsage {
     private static let isoFractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -14,7 +54,7 @@ enum LocalUsage {
         return f
     }()
 
-    static func tokensLast24h() -> Int? {
+    static func activity(now: Date = Date()) -> LocalActivity? {
         let fm = FileManager.default
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
         guard let enumerator = fm.enumerator(
@@ -23,9 +63,8 @@ enum LocalUsage {
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        let cutoff = Date().addingTimeInterval(-24 * 3600)
-        var total = 0
-        var found = false
+        let cutoff = now.addingTimeInterval(-24 * 3600)
+        var samples: [(time: Date, model: String, tokens: Int)] = []
 
         for case let url as URL in enumerator {
             guard url.pathExtension == "jsonl",
@@ -43,13 +82,14 @@ enum LocalUsage {
                       let message = obj["message"] as? [String: Any],
                       let usage = message["usage"] as? [String: Any]
                 else { continue }
+                var tokens = 0
                 for key in ["input_tokens", "output_tokens", "cache_creation_input_tokens"] {
-                    total += (usage[key] as? NSNumber)?.intValue ?? 0
+                    tokens += (usage[key] as? NSNumber)?.intValue ?? 0
                 }
-                found = true
+                samples.append((ts, (message["model"] as? String) ?? "", tokens))
             }
         }
-        return found ? total : nil
+        return samples.isEmpty ? nil : LocalActivity.build(samples: samples, now: now)
     }
 
     /// Cheaply pulls the value of `"timestamp":"..."` out of a JSONL line

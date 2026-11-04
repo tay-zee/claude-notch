@@ -83,7 +83,8 @@ enum OAuthSignIn {
         let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
         UsageService.saveCachedCredentials(UsageService.Credentials(
             accessToken: access,
-            plan: nil,
+            subscriptionType: nil,
+            rateLimitTier: nil,
             expiresAt: Date().addingTimeInterval(expiresIn),
             refreshToken: json["refresh_token"] as? String,
             independent: true

@@ -7,8 +7,12 @@ struct NotchLayout {
     let notchHeight: CGFloat
     let hasRealNotch: Bool
 
-    /// Size of the content area that appears below the notch when expanded.
-    static let expandedContentSize = CGSize(width: 400, height: 186)
+    /// Width of the expanded panel. Its height follows the content
+    /// (see `ExpandedContent.contentHeight`).
+    static let expandedWidth: CGFloat = 400
+    /// Padding between the notch and the content, and below the content.
+    static let expandedTopInset: CGFloat = 6
+    static let expandedBottomInset: CGFloat = 16
     /// How far the collapsed "tongue" extends below the notch.
     static let collapsedTongue: CGFloat = 10
 
@@ -36,9 +40,9 @@ struct NotchLayout {
         CGSize(width: notchWidth, height: notchHeight + Self.collapsedTongue)
     }
 
-    var expandedWindowSize: CGSize {
-        CGSize(width: Self.expandedContentSize.width,
-               height: notchHeight + Self.expandedContentSize.height)
+    func expandedWindowSize(contentHeight: CGFloat) -> CGSize {
+        CGSize(width: Self.expandedWidth,
+               height: notchHeight + Self.expandedTopInset + contentHeight + Self.expandedBottomInset)
     }
 
     /// Window frame (AppKit coordinates, bottom-left origin) anchored to the

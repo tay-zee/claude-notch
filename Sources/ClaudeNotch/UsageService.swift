@@ -6,9 +6,13 @@ import Security
 /// expires it refreshes it itself, caching the rotated pair in an app-local
 /// Keychain item so Claude Code's own entry is never modified.
 enum UsageService {
-    struct Credentials {
+    struct Credentials: Equatable {
         let accessToken: String
-        let plan: String?
+        /// Raw plan family from the credentials or profile: "pro", "max", …
+        var subscriptionType: String?
+        /// Server tier id, e.g. "default_claude_max_20x" — the only field
+        /// that tells Ultra (formerly Max 20x) apart from Max (formerly 5x).
+        var rateLimitTier: String?
         let expiresAt: Date?
         let refreshToken: String?
         /// True when this chain came from the app's own OAuth sign-in rather
@@ -16,6 +20,10 @@ enum UsageService {
         /// rotated out from under us, so they never fall back to reading
         /// Claude Code's Keychain item.
         var independent = false
+
+        var planName: String? {
+            UsageService.planDisplayName(subscriptionType: subscriptionType, rateLimitTier: rateLimitTier)
+        }
     }
 
     private static let claudeCodeService = "Claude Code-credentials"
@@ -35,10 +43,11 @@ enum UsageService {
         // access list). Its item is only touched when our chain can't serve.
         let cached = cachedCredentials()
         if let creds = await usableCredentials(from: cached) {
-            snap.plan = creds.plan
             let result = await performRequest(token: creds.accessToken)
             if result.status != 401 && result.status != 403 {
                 apply(result, to: &snap)
+                let enriched = result.status == 200 ? await enrichPlan(creds) : creds
+                snap.plan = enriched.planName
                 return snap
             }
             clearCachedCredentials()
@@ -59,12 +68,11 @@ enum UsageService {
             snap.errorMessage = "No Claude Code credentials found. Sign in with the Claude Code CLI, then right-click → Refresh."
             return snap
         }
-        snap.plan = creds.plan
 
         // Refresh proactively if the token is expired (or about to be).
         if let exp = creds.expiresAt, exp.timeIntervalSinceNow < 60,
            let rt = creds.refreshToken,
-           let refreshed = await refreshAccessToken(rt, plan: creds.plan) {
+           let refreshed = await refreshAccessToken(rt, like: creds) {
             creds = refreshed
         }
 
@@ -72,16 +80,18 @@ enum UsageService {
 
         // Stale token that thought it was valid: refresh once and retry.
         if result.status == 401, let rt = creds.refreshToken,
-           let refreshed = await refreshAccessToken(rt, plan: creds.plan) {
+           let refreshed = await refreshAccessToken(rt, like: creds) {
             creds = refreshed
             result = await performRequest(token: creds.accessToken)
         }
 
         if result.status == 200 {
+            creds = await enrichPlan(creds)
             // Seed the app-local chain so future fetches skip Claude Code's
             // item (and its prompts) entirely.
             saveCachedCredentials(creds)
         }
+        snap.plan = creds.planName
         apply(result, to: &snap)
         return snap
     }
@@ -92,7 +102,7 @@ enum UsageService {
         guard let creds else { return nil }
         if let exp = creds.expiresAt, exp.timeIntervalSinceNow > 60 { return creds }
         guard let rt = creds.refreshToken else { return nil }
-        return await refreshAccessToken(rt, plan: creds.plan, independent: creds.independent)
+        return await refreshAccessToken(rt, like: creds)
     }
 
     private static func apply(
@@ -105,16 +115,13 @@ enum UsageService {
                 snap.errorMessage = "Unexpected response from the usage API."
                 return
             }
-            snap.session = window(from: json["five_hour"])
-            snap.week = window(from: json["seven_day"])
-            parseLimits(json["limits"], into: &snap)
-            // Older payload shape: model-scoped weeklies as top-level keys.
-            if snap.scopedWeeks.isEmpty, let opus = window(from: json["seven_day_opus"]) {
-                snap.scopedWeeks.append(ScopedUsage(name: "Opus", window: opus))
-            }
-            if snap.session == nil && snap.week == nil {
-                snap.errorMessage = "Usage API responded but no limit windows were found (API plans don't report subscription usage)."
-            }
+            let parsed = parseUsage(json)
+            snap.session = parsed.session
+            snap.week = parsed.week
+            snap.scopedWeeks = parsed.scopedWeeks
+            snap.serverHeadline = parsed.serverHeadline
+            snap.credits = parsed.credits
+            snap.errorMessage = parsed.errorMessage
         case 401, 403:
             snap.errorMessage = "Couldn't refresh the session token — run `claude` in a terminal to sign in again."
         case 429:
@@ -128,7 +135,11 @@ enum UsageService {
     }
 
     private static func performRequest(token: String) async -> (status: Int, json: [String: Any]?, errorDescription: String?) {
-        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        await getJSON(URL(string: "https://api.anthropic.com/api/oauth/usage")!, token: token)
+    }
+
+    private static func getJSON(_ url: URL, token: String) async -> (status: Int, json: [String: Any]?, errorDescription: String?) {
+        var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
@@ -146,32 +157,93 @@ enum UsageService {
 
     // MARK: - Parsing
 
-    /// The `limits` array is the structured source of truth: session and
-    /// weekly-all windows, plus one `weekly_scoped` entry per model-specific
-    /// limit (e.g. Fable) named via `scope.model.display_name`.
+    /// Builds the usage windows from a 200 payload.
+    ///
+    /// `five_hour` / `seven_day` carry the utilization; the `limits` array
+    /// is the structured source of truth on top: one row per meter with the
+    /// server's severity, its `is_active` headline pick, and one
+    /// `weekly_scoped` row per model-specific limit (e.g. Fable) named via
+    /// `scope.model.display_name`. Verified Ultra accounts send
+    /// `five_hour: null` and no `session` row — that is a plan feature, not
+    /// an error, so the snapshot simply has no session window.
+    static func parseUsage(_ json: [String: Any]) -> UsageSnapshot {
+        var snap = UsageSnapshot()
+        snap.session = window(from: json["five_hour"])
+        snap.week = window(from: json["seven_day"])
+        parseLimits(json["limits"], into: &snap)
+        // Older payload shape: model-scoped weeklies as top-level keys.
+        if snap.scopedWeeks.isEmpty, let opus = window(from: json["seven_day_opus"]) {
+            snap.scopedWeeks.append(ScopedUsage(name: "Opus", window: opus))
+        }
+        snap.credits = credits(from: json["extra_usage"])
+        if !snap.hasAnyWindow {
+            snap.errorMessage = "Usage API responded but no limit windows were found (API plans don't report subscription usage)."
+        }
+        return snap
+    }
+
     private static func parseLimits(_ any: Any?, into snap: inout UsageSnapshot) {
         guard let limits = any as? [[String: Any]] else { return }
+        var active: [Meter] = []
         for entry in limits {
             guard let kind = entry["kind"] as? String,
                   let percent = (entry["percent"] as? NSNumber)?.doubleValue
             else { continue }
-            var resets: Date?
-            if let s = entry["resets_at"] as? String { resets = parseDate(s) }
-            let w = UsageWindowInfo(percent: min(max(percent, 0), 100), resetsAt: resets)
+            let resets = (entry["resets_at"] as? String).flatMap(parseDate)
+            let severity = Severity(serverValue: entry["severity"])
+            let w = UsageWindowInfo(percent: min(max(percent, 0), 100), resetsAt: resets, severity: severity)
+            let isActive = (entry["is_active"] as? Bool) ?? false
+            let meter: Meter
 
             switch kind {
             case "session":
-                if snap.session == nil { snap.session = w }
+                if snap.session == nil { snap.session = w } else { snap.session?.severity = severity }
+                meter = .session
             case "weekly_all":
-                if snap.week == nil { snap.week = w }
+                if snap.week == nil { snap.week = w } else { snap.week?.severity = severity }
+                meter = .week
             case "weekly_scoped":
-                let name = (((entry["scope"] as? [String: Any])?["model"]
-                    as? [String: Any])?["display_name"] as? String) ?? "Model"
+                let name = scopeLabel(entry["scope"]) ?? "Model"
                 snap.scopedWeeks.append(ScopedUsage(name: name, window: w))
+                meter = .scoped(name)
             default:
-                break
+                // Unknown meters still render when the server labels them:
+                // the contract is that a new meter needs no client release.
+                guard let name = scopeLabel(entry["scope"]) else { continue }
+                snap.scopedWeeks.append(ScopedUsage(name: name, window: w))
+                meter = .scoped(name)
+            }
+            if isActive { active.append(meter) }
+        }
+
+        if active.count == 1 {
+            snap.serverHeadline = active[0]
+        } else if active.contains(.session) {
+            snap.serverHeadline = .session
+        } else if active.contains(.week) {
+            snap.serverHeadline = .week
+        }
+    }
+
+    private static func scopeLabel(_ any: Any?) -> String? {
+        guard let scope = any as? [String: Any] else { return nil }
+        for key in ["model", "surface"] {
+            if let name = (scope[key] as? [String: Any])?["display_name"] as? String, !name.isEmpty {
+                return name
             }
         }
+        return nil
+    }
+
+    private static func credits(from any: Any?) -> UsageCredits? {
+        guard let dict = any as? [String: Any] else { return nil }
+        return UsageCredits(
+            isEnabled: (dict["is_enabled"] as? Bool) ?? false,
+            usedDollars: (dict["used_credits"] as? NSNumber)?.doubleValue ?? 0,
+            monthlyLimitDollars: (dict["monthly_limit"] as? NSNumber)?.doubleValue,
+            utilization: (dict["utilization"] as? NSNumber)?.doubleValue,
+            currency: (dict["currency"] as? String) ?? "USD"
+        )
     }
 
     private static func window(from any: Any?) -> UsageWindowInfo? {
@@ -192,11 +264,62 @@ enum UsageService {
         return f.date(from: s)
     }
 
+    // MARK: - Plan names
+
+    /// Display name for the plan badge. Anthropic renamed the tiers on
+    /// 2026-10-30 (Max 5x → Max, Max 20x → Ultra) but the credentials still
+    /// say `subscriptionType: "max"` for both, so the rate-limit tier id is
+    /// what tells them apart.
+    static func planDisplayName(subscriptionType: String?, rateLimitTier: String?) -> String? {
+        let tier = rateLimitTier?.lowercased() ?? ""
+        if tier.contains("ultra") || tier.contains("max_20x") { return "Ultra" }
+        if tier.contains("max_5x") { return "Max" }
+        guard let sub = subscriptionType?.lowercased().trimmingCharacters(in: .whitespaces),
+              !sub.isEmpty else { return nil }
+        switch sub {
+        case "max": return "Max"
+        case "pro": return "Pro"
+        case "ultra": return "Ultra"
+        case "team": return "Team"
+        case "enterprise": return "Enterprise"
+        default: return sub.prefix(1).uppercased() + sub.dropFirst()
+        }
+    }
+
+    /// `organization_type` from the OAuth profile ("claude_max") → "max".
+    static func subscriptionType(fromOrganizationType orgType: String?) -> String? {
+        guard var s = orgType?.lowercased(), !s.isEmpty else { return nil }
+        if s.hasPrefix("claude_") { s.removeFirst("claude_".count) }
+        return s.isEmpty ? nil : s
+    }
+
+    private static var profileCheckedAt: Date?
+
+    /// Fills in the plan family and tier for chains that lack them (the
+    /// app's own sign-in has no Claude Code credentials to copy them from)
+    /// via the OAuth profile endpoint. At most one attempt per hour, and a
+    /// failure never affects the usage data.
+    private static func enrichPlan(_ creds: Credentials) async -> Credentials {
+        guard creds.rateLimitTier == nil || creds.subscriptionType == nil else { return creds }
+        if let last = profileCheckedAt, Date().timeIntervalSince(last) < 3600 { return creds }
+        profileCheckedAt = Date()
+
+        let result = await getJSON(URL(string: "https://api.anthropic.com/api/oauth/profile")!, token: creds.accessToken)
+        guard result.status == 200, let org = result.json?["organization"] as? [String: Any] else { return creds }
+        var updated = creds
+        if updated.rateLimitTier == nil, let tier = org["rate_limit_tier"] as? String, !tier.isEmpty {
+            updated.rateLimitTier = tier
+        }
+        if updated.subscriptionType == nil {
+            updated.subscriptionType = subscriptionType(fromOrganizationType: org["organization_type"] as? String)
+        }
+        if updated != creds { saveCachedCredentials(updated) }
+        return updated
+    }
+
     // MARK: - Token refresh
 
-    private static func refreshAccessToken(
-        _ refreshToken: String, plan: String?, independent: Bool = false
-    ) async -> Credentials? {
+    private static func refreshAccessToken(_ refreshToken: String, like template: Credentials) async -> Credentials? {
         var request = URLRequest(url: URL(string: "https://console.anthropic.com/v1/oauth/token")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -215,10 +338,11 @@ enum UsageService {
         let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
         let creds = Credentials(
             accessToken: access,
-            plan: plan,
+            subscriptionType: template.subscriptionType,
+            rateLimitTier: template.rateLimitTier,
             expiresAt: Date().addingTimeInterval(expiresIn),
             refreshToken: (json["refresh_token"] as? String) ?? refreshToken,
-            independent: independent
+            independent: template.independent
         )
         saveCachedCredentials(creds)
         return creds
@@ -249,17 +373,16 @@ enum UsageService {
               let oauth = root["claudeAiOauth"] as? [String: Any],
               let token = oauth["accessToken"] as? String else { return nil }
 
-        var plan: String?
-        if let sub = oauth["subscriptionType"] as? String, !sub.isEmpty {
-            plan = sub.prefix(1).uppercased() + sub.dropFirst()
-        }
         var expires: Date?
         if let ms = (oauth["expiresAt"] as? NSNumber)?.doubleValue {
             expires = Date(timeIntervalSince1970: ms / 1000)
         }
+        let sub = (oauth["subscriptionType"] as? String).flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        let tier = (oauth["rateLimitTier"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return Credentials(
             accessToken: token,
-            plan: plan,
+            subscriptionType: sub,
+            rateLimitTier: tier,
             expiresAt: expires,
             refreshToken: oauth["refreshToken"] as? String,
             independent: (oauth["independent"] as? Bool) ?? false
@@ -270,7 +393,8 @@ enum UsageService {
         var oauth: [String: Any] = ["accessToken": creds.accessToken]
         if let rt = creds.refreshToken { oauth["refreshToken"] = rt }
         if let exp = creds.expiresAt { oauth["expiresAt"] = exp.timeIntervalSince1970 * 1000 }
-        if let plan = creds.plan { oauth["subscriptionType"] = plan.lowercased() }
+        if let sub = creds.subscriptionType { oauth["subscriptionType"] = sub }
+        if let tier = creds.rateLimitTier { oauth["rateLimitTier"] = tier }
         if creds.independent { oauth["independent"] = true }
         guard let data = try? JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth]) else { return }
 
